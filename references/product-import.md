@@ -312,6 +312,7 @@ target. It sends nothing to the store.
 node scripts/import-apply.mjs <store URL> --key-file <key file> --dry-run     every check + the list of writes; writes nothing
 node scripts/import-apply.mjs <store URL> --key-file <key file>               writes, as DRAFTS
 node scripts/import-apply.mjs <store URL> --key-file <key file> --publish     publishes them — status only
+node scripts/import-apply.mjs <store URL> --key-file <key file> --photos-only photos made again → the store — photos only
 add --only <key,key> to any of them to act on those products only
 ```
 
@@ -330,6 +331,19 @@ one's own current variations back, as they are (the shop's filter counts options
 publishing alone does not refresh it). A fix the merchant made in wp-admin during the review stays. A run without
 `--publish` updates what the plan says — it would overwrite such a fix — so after the merchant edits a product in
 wp-admin, publish it with `--publish --only <its key>` instead of applying again.
+
+**`--photos-only` changes the photos and nothing else** — for photos made again after the products were imported
+(a new `photos` size or ratio, a photo kept or excluded since), when the merchant may have edited the products in the
+store. Run `import-photos.mjs` first, then `--photos-only --dry-run`, then without `--dry-run`. Each photo of the last
+import is swapped for its new version wherever the store uses it: the featured photo, the gallery, the photo a colour
+switches to, a photo swatch. The gallery keeps the store's order. A photo the merchant added stays, and one they
+took out stays out. A photo kept since the last import is added at the end, and one no longer kept leaves the
+gallery; a colour still pointing at it is named (`!`), so link it to another photo or keep it. Title, slug, prices,
+SKU, category, descriptions, status and combinations are not sent. The read-back checks that every one of them is
+as it was before the run (✗ names any that moved). Only the photo checks run. When a colour's photo changes, the
+product's variations are sent back as the store has them, with only those photo ids changed. The store then resets
+each option's own "extra fee" and "stock" for that product to the library's. It keeps both but charges neither and
+enforces neither: the price paid and the stock live on the combinations. The run says so when it happens.
 
 **What to keep:** `plan.json`, `record.json` and `source/`. `images/` is needed only until its photos are uploaded:
 a re-run reuses every photo record.json already has in the store without reading the file.
@@ -355,6 +369,8 @@ media id — the import deletes nothing; the merchant removes them in the media 
 | `is dropped but has N values — set keep_value` | a dropped option would keep its first variant | name the value the store sells |
 | `value "…" has no variant left to sell` | that value only exists with a value `keep_value` left out | exclude it (`include: false`), or keep another value |
 | `the source says: "…" … set notes_checked` | the description's caveats are not confirmed in the copy | make the copy carry them, then `notes_checked: true` |
+| `not imported yet — --photos-only changes the photos of products this import already wrote` | `--photos-only` on a product with no store id in record.json | run without it first |
+| `! … still points at photo …, no longer kept` (photos-only) | a colour links to a photo the plan no longer keeps | keep that photo, or link another to the colour in wp-admin |
 | `the kept sheet is missing or older` | a kept photo changed since the sheets were drawn, or they never were | run `import-photos.mjs`, open the kept sheet, look |
 | `… are the same file, and each is kept` | copies of one photo kept before fetch found them (a re-fetch keeps decisions) | keep one, exclude the others (`duplicate`); move an excluded copy's `values` to the kept one; check the colour lines |
 | `skip: true needs a skip_reason` | a product left out without saying why | write the reason |

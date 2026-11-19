@@ -3,7 +3,7 @@
  * import-apply.mjs — step 4 of a product import: write the reviewed plan into the store, as DRAFTS.
  *
  *   node import-apply.mjs <site-url> --key-file <key file> [--plan product-import/plan.json] [--only <key,…>]
- *                         [--dry-run] [--publish]
+ *                         [--dry-run] [--publish | --photos-only]
  *
  *   --key-file  a file holding the store's API key (one line CL_API_KEY=…); or set CL_API_KEY. The key is
  *               REFUSED on the command line: it would stay in the shell's history and the conversation.
@@ -13,6 +13,12 @@
  *               variations back (the shop's filter counts options on published products only, and publishing
  *               alone does not refresh it). It writes nothing else — a fix made in wp-admin during the draft
  *               review stays.
+ *   --photos-only  PHOTOS ONLY, for products this import already wrote — after the photos were made again (a new
+ *               size or ratio, a photo kept or excluded). Each photo of the last import is swapped for its new
+ *               version wherever the store uses it: the featured photo, the gallery (the store's order; photos the
+ *               merchant added stay), a colour's photo switch, a photo swatch. Title, slug, prices, SKU, category,
+ *               descriptions, status and combinations are not sent; the read-back checks they did not move. Only
+ *               the plan's photo checks run (images, photos).
  *
  * It REFUSES, before the first write, while any of these holds (all are listed at once):
  *   rights    a product from a retailer's own store (not a supplier platform) lacks rights_confirmed: true
@@ -41,7 +47,7 @@ import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { clapi, storeAccess } from './lib/clapi.mjs';
-import { checkPlan, pricesFor, productBody, variationsBody, storeVariants, activeIdx, slugify, targetOf, libraryIssues, boxRatio, photoLinks, asReplaceRow } from './lib/plan.mjs';
+import { checkPlan, pricesFor, productBody, variationsBody, storeVariants, activeIdx, slugify, targetOf, libraryIssues, boxRatio, photoLinks, asReplaceRow, galleryOrder, photoSwap, PHOTO_GATES } from './lib/plan.mjs';
 import { MAX_BYTES } from './lib/images.mjs';
 
 const argv = process.argv.slice(2);
@@ -53,17 +59,20 @@ const PLAN = resolve(opt('--plan') || join('product-import', 'plan.json'));
 const DIR = dirname(PLAN);
 const DRY = flag('--dry-run');
 const PUBLISH = flag('--publish');
+const PHOTOS_ONLY = flag('--photos-only');
 const ONLY = opt('--only') ? new Set(opt('--only').split(',').map((s) => s.trim()).filter(Boolean)) : null;
-const USAGE = 'usage: node import-apply.mjs <site-url> --key-file <key file> [--plan product-import/plan.json] [--only <key,…>] [--dry-run] [--publish]';
+const USAGE = 'usage: node import-apply.mjs <site-url> --key-file <key file> [--plan product-import/plan.json] [--only <key,…>] [--dry-run] [--publish | --photos-only]';
 
 const NEEDED = ['products', 'media', 'categories', 'global_variations', 'product_variations', 'product_variants'];
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const short = (s) => createHash('sha1').update(s).digest('hex').slice(0, 12);
 const say = (s = '') => console.log(s);
+const fileBytes = (f) => { try { return statSync(join(DIR, f)).size; } catch { return null; } };
 
 async function main() {
   const access = storeAccess({ positional, keyFile: opt('--key-file'), readFile: (f) => readFileSync(f, 'utf8') });
   if (access.error) { console.error(`✗ ${access.error}\n${USAGE}`); return 1; }
+  if (PUBLISH && PHOTOS_ONLY) { console.error(`✗ --publish and --photos-only are two different runs — run them one after the other\n${USAGE}`); return 1; }
   if (!existsSync(PLAN)) { console.error(`✗ no plan at ${PLAN} — run import-fetch.mjs first`); return 1; }
   const fullPlan = JSON.parse(readFileSync(PLAN, 'utf8'));
   if (ONLY) {
@@ -88,8 +97,8 @@ async function main() {
   if (PUBLISH) return publishOnly(api, plan, record, saveRecord, site);
 
   // ── 1. the plan's own gates — no network ──
-  const fileBytes = (f) => { try { return statSync(join(DIR, f)).size; } catch { return null; } };
   const errors = checkPlan(plan, sources, { fileBytes, maxBytes: MAX_BYTES, uploaded: (h) => Boolean(record.media?.[h]) });
+  if (PHOTOS_ONLY) return photosOnly(api, plan, sources, record, saveRecord, errors);
 
   // ── 2. the store's gates — reads only ──
   const path = {};
@@ -127,35 +136,7 @@ async function main() {
     const prices = pricesFor(p, src, plan.pricing || {});
     say(`• ${p.copy.title}  [${p.key}]`);
 
-    // images — what is uploaded is the file import-photos.mjs made (one format, ratio and size); the plan's gates
-    // refused any kept photo without one. A file already in the store (record.json, by its hash) is not read
-    // again, so a re-run does not need images/ for photos uploaded before.
-    const kept = p.images.filter((i) => i.decision === 'keep');
-    totals.kept += kept.length;
-    totals.candidates += p.images.filter((i) => i.file).length;
-    const mediaFor = {};   // file -> media id
-    const mediaUrl = {};   // file -> media URL (a photo swatch is drawn from its URL, not its id)
-    let already = 0;
-    const entries = [];
-    for (const [n, img] of kept.entries()) {
-      const known = img.final.sha256 && record.media[img.final.sha256];
-      const bytes = known ? null : readFileSync(join(DIR, img.final.file));
-      const hash = known ? img.final.sha256 : sha(bytes);
-      let m = record.media[hash];
-      if (m) { already++; totals.photosReused++; }
-      if (!m && !DRY) {
-        const body = { filename: `${p.copy.slug || slugify(p.copy.title)}-${String(n + 1).padStart(2, '0')}.jpg`, data_base64: bytes.toString('base64'), alt: img.alt, title: img.alt };
-        const row = await api.post(path.media, body, `import-media-${hash.slice(0, 32)}`);
-        m = record.media[hash] = { id: row.id, url: row.url };
-        totals.photosUploaded++;
-      } else if (!m) totals.photosUploaded++;
-      mediaFor[img.file] = m?.id ?? `(new ${basename(img.file)})`;
-      mediaUrl[img.file] = m?.url ?? null;
-      entries.push({ file: img.file, uploaded: img.final.file, sha256: hash, media_id: m?.id ?? null, url: m?.url ?? null,
-        source: { platform: src.platform, product_id: src.pid, values: img.values || [], original_url: img.source_url,
-          ...(img.original_url ? { larger_original_url: img.original_url } : {}) },
-        shrink: img.shrink, made: { target: img.final.target, changes: img.final.changes, edge: img.final.edge } });
-    }
+    const { kept, mediaFor, mediaUrl, already, entries } = await uploadKept(api, path, p, src, record, totals);
     // the product's photos are exactly these now; a photo it had before and no longer has is named below
     const replaced = (rec.images || []).filter((x) => x.media_id && !entries.some((e) => e.sha256 === x.sha256)).length;
     rec.images = entries;
@@ -368,6 +349,168 @@ async function publishOnly(api, plan, record, saveRecord, site) {
   return notYet.length ? 1 : 0;
 }
 
+/**
+ * A product's kept photos into the store: the files import-photos.mjs made (one format, ratio and size; the plan's
+ * gates refused any kept photo without one), deduplicated by hash. A file already in the store (record.json, by its
+ * hash) is not read again, so a re-run does not need images/ for photos uploaded before.
+ */
+async function uploadKept(api, path, p, src, record, totals) {
+  const kept = p.images.filter((i) => i.decision === 'keep');
+  totals.kept += kept.length;
+  totals.candidates += p.images.filter((i) => i.file).length;
+  const mediaFor = {};   // file -> media id
+  const mediaUrl = {};   // file -> media URL (a photo swatch is drawn from its URL, not its id)
+  let already = 0;
+  const entries = [];
+  for (const [n, img] of kept.entries()) {
+    const known = img.final.sha256 && record.media[img.final.sha256];
+    const bytes = known ? null : readFileSync(join(DIR, img.final.file));
+    const hash = known ? img.final.sha256 : sha(bytes);
+    let m = record.media[hash];
+    if (m) { already++; totals.photosReused++; }
+    if (!m && !DRY) {
+      const body = { filename: `${p.copy.slug || slugify(p.copy.title)}-${String(n + 1).padStart(2, '0')}.jpg`, data_base64: bytes.toString('base64'), alt: img.alt, title: img.alt };
+      const row = await api.post(path.media, body, `import-media-${hash.slice(0, 32)}`);
+      m = record.media[hash] = { id: row.id, url: row.url };
+      totals.photosUploaded++;
+    } else if (!m) totals.photosUploaded++;
+    mediaFor[img.file] = m?.id ?? `(new ${basename(img.file)})`;
+    mediaUrl[img.file] = m?.url ?? null;
+    entries.push({ file: img.file, uploaded: img.final.file, sha256: hash, media_id: m?.id ?? null, url: m?.url ?? null,
+      source: { platform: src.platform, product_id: src.pid, values: img.values || [], original_url: img.source_url,
+        ...(img.original_url ? { larger_original_url: img.original_url } : {}) },
+      shrink: img.shrink, made: { target: img.final.target, changes: img.final.changes, edge: img.final.edge } });
+  }
+  return { kept, mediaFor, mediaUrl, already, entries };
+}
+
+// What a photos-only run sends, per door — checked against the store's /openapi like a full run's SENDS.
+const PHOTO_SENDS = [
+  ['post', 'products', ['featured_image_id', 'gallery_image_ids']],
+  ['post', 'media', ['filename', 'data_base64', 'alt', 'title']],
+  ['post', 'product_variations', ['product_id', 'variations']],
+];
+// The product fields a photos-only run may change; every other field the store returns must read back as before
+// (`variations` is compared on its own, photo ids aside).
+const PHOTO_FIELDS = ['featured_image_id', 'gallery_image_ids', 'image', 'variations'];
+// A product's variations as the store keeps them, photo ids included: what must read back as sent.
+const variationsKey = (rows) => JSON.stringify((rows || []).map((r) => [r.global_variation_id, r.is_active === 'no' ? 'no' : 'yes',
+  (r.options || []).map((o) => [o.global_option_id, o.title || null, o.color_code || null, Number(o.gallery_img_id) || 0, Number(o.img_id) || 0])]));
+
+/**
+ * --photos-only: PHOTOS ONLY, for products this import already wrote (record.json). Uploads the kept photos not in
+ * the store yet, then swaps each photo of the last import for its new version wherever the store uses it (photoSwap):
+ * the featured photo, the gallery, a colour's photo switch, a photo swatch. It writes the product's featured photo
+ * and gallery, and its variations only when a colour's photo id changed (sent back as the store has them, photo ids
+ * swapped). Title, slug, prices, SKU, category, descriptions, status and combinations are never sent; the read-back
+ * checks every one of them is as it was before the run. Only the plan's photo checks run.
+ */
+async function photosOnly(api, plan, sources, record, saveRecord, planErrors) {
+  const errors = planErrors.filter((e) => PHOTO_GATES.includes(e.gate));
+  const path = {};
+  const now = {};       // key -> the product and its variations as the store has them now
+  let res = {};
+  try {
+    res = (await api.get('me')).resources || {};
+    for (const slug of ['products', 'media', 'product_variations']) {
+      const missing = ['read', 'write'].filter((s) => !(res[slug]?.scopes || []).includes(s));
+      if (missing.length) errors.push({ key: null, gate: 'door', message: `this key cannot ${missing.join(' + ')} "${slug}" — the store owner ticks it on the key (wp-admin → the plugin's API page)` });
+      path[slug] = String(res[slug]?.path || slug.replace(/^product_/, 'product/'));
+    }
+    if (!errors.some((e) => e.gate === 'door')) {
+      errors.push(...(await openapiCheck(api, path, PHOTO_SENDS)));
+      for (const p of plan.products.filter((x) => !x.skip)) {
+        const id = record.products[p.key]?.product_id;
+        if (!id) { errors.push({ key: p.key, gate: 'plan', message: 'not imported yet — --photos-only changes the photos of products this import already wrote: run without it first' }); continue; }
+        try {
+          const product = await api.get(`${path.products}/${id}`);
+          const v = await api.get(path.product_variations, { product_id: id });
+          now[p.key] = { product, rows: Array.isArray(v) ? v : v?.items || [] };
+        } catch (e) {
+          if (e.status !== 404) throw e;
+          errors.push({ key: p.key, gate: 'door', message: `product ${id} (from record.json) is no longer in the store — remove "${p.key}" from record.json and run without --photos-only to create it again` });
+        }
+      }
+    }
+  } catch (e) {
+    errors.push({ key: null, gate: 'door', message: `${e.message} — the store's own checks could not run` });
+  }
+  if (errors.length) {
+    say(`import-apply --photos-only: REFUSED — ${errors.length} thing(s) to fix before anything is written:\n`);
+    for (const e of errors) say(`  ✗ [${e.gate}]${e.key ? ` ${e.key}` : ''}: ${e.message}`);
+    return 1;
+  }
+
+  const usedBefore = mediaInUse(record);
+  const totals = { products: 0, skipped: 0, kept: 0, candidates: 0, photosUploaded: 0, photosReused: 0, links: 0, readBackFailed: 0 };
+  const optionName = optionNamer(api, res);
+  say(`import-apply --photos-only ${DRY ? '(DRY RUN — nothing is written) ' : ''}→ ${record.site} — the photos only\n`);
+  for (const p of plan.products) {
+    if (p.skip) { totals.skipped++; say(`• [${p.key}] skipped — ${p.skip_reason}`); continue; }
+    const rec = record.products[p.key];
+    const { product, rows } = now[p.key];
+    say(`• ${product.title}  [${p.key}] → product ${rec.product_id}`);
+    const up = await uploadKept(api, path, p, sources[p.key], record, totals);
+    const after = galleryOrder(p).map((i) => ({ file: i.file, media_id: up.mediaFor[i.file], url: up.mediaUrl[i.file] }));
+    const s = photoSwap({ product, rows, before: rec.images || [], after, featuredFile: p.featured });
+    const featuredWas = Number(product.featured_image_id) || 0;
+    say(`    photos: ${up.kept.length} kept (${up.already} already in the store's library) — ${photoLine(up.kept)}`);
+    say(`    gallery: ${(product.gallery_image_ids || []).length} → ${s.gallery.length} photo(s), in the store's order${s.added.length ? `; added at the end: ${s.added.map((f) => basename(f)).join(', ')}` : ''}${s.removed.length ? `; ${s.removed.length} no longer kept, taken out` : ''}${s.productChanged ? '' : ' — nothing to change'}`);
+    if (s.featured !== featuredWas) say(`    featured photo: ${featuredWas || 'none'} → ${s.featured}`);
+    if (s.rowsChanged) say(`    colour photos: ${s.swapped} link(s) moved to the new photos — the variations go back as the store has them, only these photo ids changed (the store then resets this product's own per-option "extra fee" and "stock", which it keeps but neither charges nor enforces)`);
+    for (const d of s.dead) {
+      say(`    ! ${await optionName(d.global_variation_id, d.global_option_id, d.title)} still points at photo ${d.media_id}, no longer kept: ${d.field === 'img_id' ? 'its swatch keeps showing that photo' : 'it leaves the gallery, so picking it no longer changes the photo'} — keep that photo, or link another in wp-admin`);
+    }
+    say('    not sent: title, slug, prices, SKU, category, descriptions, status, combinations');
+    totals.products++;
+    totals.links += s.swapped;
+    if (DRY) continue;
+
+    if (s.productChanged) await api.patch(`${path.products}/${rec.product_id}`, { featured_image_id: s.featured, gallery_image_ids: s.gallery });
+    if (s.rowsChanged) await api.post(path.product_variations, { product_id: rec.product_id, variations: s.rows });
+    rec.images = up.entries;
+    rec.photos_updated_at = new Date().toISOString();
+    record.products[p.key] = rec;
+    saveRecord();
+
+    // read back: the photos as sent, and every other field exactly as it was before the run
+    const back = await api.get(`${path.products}/${rec.product_id}`);
+    const v = await api.get(path.product_variations, { product_id: rec.product_id });
+    const problems = [];
+    if ((back.gallery_image_ids || []).map(Number).join() !== s.gallery.map(Number).join()) problems.push(`gallery ${(back.gallery_image_ids || []).length} photo(s), sent ${s.gallery.length}`);
+    if (Number(back.featured_image_id) !== Number(s.featured)) problems.push(`featured photo ${back.featured_image_id}, sent ${s.featured}`);
+    if (variationsKey(Array.isArray(v) ? v : v?.items) !== variationsKey(s.rows)) problems.push('the variations read back differently from the store\'s own with the photo ids swapped');
+    const moved = Object.keys(product).filter((k) => !PHOTO_FIELDS.includes(k) && JSON.stringify(back[k]) !== JSON.stringify(product[k]));
+    if (moved.length) problems.push(`changed though not sent: ${moved.join(', ')}`);
+    if (problems.length) totals.readBackFailed++;
+    say(`    read back: ${problems.length ? `✗ ${problems.join('; ')}` : `${(back.gallery_image_ids || []).length} photo(s) ✓, variations ✓, every other field as before the run ✓ (title "${back.title}")`}`);
+    say(`    look at it: ${back.url || `${record.site}/?post_type=product&p=${rec.product_id}&preview=true`}`);
+  }
+
+  say(`\n${DRY ? 'DRY RUN — would write' : 'Written'}: the photos of ${totals.products} product(s)${totals.skipped ? `, ${totals.skipped} skipped` : ''} · photos: ${totals.kept} kept of ${totals.candidates} candidates, ${totals.photosUploaded} ${DRY ? 'to upload' : 'uploaded'}, ${totals.photosReused} already in the store · ${totals.links} colour link(s) moved · nothing else`);
+  if (DRY) { say('DRY RUN: all checks pass; a real run would make exactly the writes above.'); return 0; }
+  say(`record.json: ${join(DIR, 'record.json')}`);
+  if (totals.readBackFailed) say(`✗ ${totals.readBackFailed} product(s) read back different from what was sent — see "read back" above.`);
+  const inUse = mediaInUse(record);
+  const unused = [...usedBefore].filter((id) => !inUse.has(id));
+  if (unused.length) say(`${unused.length} photo(s) these products used before are no longer in them (media ids ${unused.join(', ')}). The import deletes nothing: remove them in the store's media library if nothing else uses them.`);
+  return totals.readBackFailed ? 1 : 0;
+}
+
+/** A variation option's name for a message: its own title, else the store's library title, else its id. */
+function optionNamer(api, res) {
+  const cache = {};
+  return async (gvId, goId, own) => {
+    if (own) return `"${own}"`;
+    try {
+      cache[gvId] = cache[gvId] || await api.get(`${String(res.global_variations?.path || 'global_variations')}/${gvId}`);
+      const o = (cache[gvId].options || []).find((x) => Number(x.id) === Number(goId));
+      if (o?.title) return `${cache[gvId].title_in_product || 'option'} "${o.title}"`;
+    } catch { /* a key without the library: the id names it */ }
+    return `option ${goId}`;
+  };
+}
+
 const priceLine = (pr) => pr.sale_price != null ? `${pr.sale_price} (was ${pr.regular_price})` : `${pr.regular_price}`;
 
 /** Every store media id record.json says a product of this import uses. */
@@ -472,14 +615,14 @@ const SENDS = [
   ['post', 'product_variants', ['product_id', 'variants']],
 ];
 
-async function openapiCheck(api, path) {
+async function openapiCheck(api, path, sends = SENDS) {
   let spec;
   try { spec = await api.get('openapi'); } catch (e) {
     console.log(`  ! could not read /openapi (${e.message}) — fields not checked against the store`);
     return [];
   }
   const errs = [];
-  for (const [method, slug, fields] of SENDS) {
+  for (const [method, slug, fields] of sends) {
     const op = spec?.paths?.[`/${path[slug]}`]?.[method];
     const props = op?.requestBody?.content?.['application/json']?.schema?.properties;
     if (!props) continue; // this door does not describe its body — nothing to compare against

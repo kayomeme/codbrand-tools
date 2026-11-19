@@ -617,6 +617,68 @@ export const asReplaceRow = (row) => ({
     ...['img_id', 'gallery_img_id'].reduce((a, k) => (o[k] ? { ...a, [k]: o[k] } : a), {}) })),
 });
 
+/**
+ * --photos-only: the store's OWN photo choices, with each photo of the last import swapped for its new version (the
+ * same fetched file, made again). `product` and `rows` are the store's product and variations as read now;
+ * `before` the last import's photos (record.json: { file, media_id, url }); `after` this run's kept photos in gallery
+ * order ({ file, media_id, url }); `featuredFile` the plan's featured photo.
+ *   - the gallery keeps the store's order; a photo the merchant added stays where it is; an import photo no longer
+ *     kept leaves it; a photo kept since the last import is added at the end. An import photo the merchant took out
+ *     of the gallery stays out.
+ *   - a colour's photo switch (gallery_img_id) and a photo swatch (img_id, its img_url following) are swapped; no link
+ *     is added or re-pointed. A link to a photo no longer kept is left as it is and returned in `dead`.
+ * -> { featured, gallery, productChanged, rows, rowsChanged, swapped, added, removed, dead }
+ */
+export const PHOTO_GATES = ['plan', 'images', 'photos']; // the checks a photos-only run keeps: nothing else is written
+
+export function photoSwap({ product, rows = [], before = [], after = [], featuredFile = null }) {
+  const now = new Map(after.map((a) => [a.file, a]));
+  const was = new Set(before.map((b) => b.file));
+  const swap = new Map(); // a media id of the last import -> its new version { id, url }, or null: no longer kept
+  for (const b of before) {
+    if (b.media_id == null) continue;
+    const a = now.get(b.file);
+    swap.set(Number(b.media_id), a ? { id: a.media_id, url: a.url ?? null } : null);
+  }
+  const ids = (product.gallery_image_ids || []).map(Number);
+  const gallery = [];
+  const removed = [];
+  for (const id of ids) {
+    if (!swap.has(id)) { gallery.push(id); continue; }
+    const n = swap.get(id);
+    if (!n) removed.push(id);
+    else if (!gallery.includes(n.id)) gallery.push(n.id);
+  }
+  const added = after.filter((a) => !was.has(a.file) && !gallery.includes(a.media_id));
+  gallery.push(...added.map((a) => a.media_id));
+
+  const f = Number(product.featured_image_id) || 0;
+  const featured = !swap.has(f) ? f : swap.get(f)?.id ?? now.get(featuredFile)?.media_id ?? f;
+
+  const dead = [];
+  let swapped = 0;
+  const out = rows.map((row) => {
+    const r = asReplaceRow(row);
+    r.options = r.options.map((o) => {
+      const x = { ...o };
+      for (const k of ['gallery_img_id', 'img_id']) {
+        const id = Number(x[k]);
+        if (!id || !swap.has(id)) continue;
+        const n = swap.get(id);
+        if (!n) { dead.push({ global_variation_id: row.global_variation_id, global_option_id: o.global_option_id, title: o.title || null, field: k, media_id: id }); continue; }
+        if (n.id === id) continue;
+        x[k] = n.id;
+        if (k === 'img_id') { if (n.url) x.img_url = n.url; else delete x.img_url; } // the swatch's picture follows its image
+        swapped++;
+      }
+      return x;
+    });
+    return r;
+  });
+  return { featured, gallery, productChanged: featured !== f || gallery.join() !== ids.join(), rows: out, rowsChanged: swapped > 0,
+    swapped, added: added.map((a) => a.file), removed, dead };
+}
+
 /** The product SKU: the source's product SKU, or the variant SKU when only one variant is left. */
 export function productSku(p, src) {
   const vs = p.options.length ? storeVariants(p) : p.variants;

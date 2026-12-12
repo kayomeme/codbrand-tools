@@ -414,7 +414,7 @@ async function photosOnly(api, plan, sources, record, saveRecord, planErrors) {
     res = (await api.get('me')).resources || {};
     for (const slug of ['products', 'media', 'product_variations']) {
       const missing = ['read', 'write'].filter((s) => !(res[slug]?.scopes || []).includes(s));
-      if (missing.length) errors.push({ key: null, gate: 'door', message: `this key cannot ${missing.join(' + ')} "${slug}" — the store owner ticks it on the key (wp-admin → the plugin's API page)` });
+      if (missing.length) errors.push({ key: null, gate: 'door', message: `this key cannot ${missing.join(' + ')} "${slug}" — ${whoGives(res[slug], missing)}` });
       path[slug] = String(res[slug]?.path || slug.replace(/^product_/, 'product/'));
     }
     if (!errors.some((e) => e.gate === 'door')) {
@@ -531,6 +531,26 @@ function photoLine(kept) {
   return `${f.length} → jpeg ${t}${parts.length ? ` (${parts.join(', ')})` : ', none changed'}`;
 }
 
+/**
+ * Who gives a key what it lacks, in words. Nothing is ticked on a key: it can do what its person's CodBrand roles allow
+ * (a person's own key) or what its role allows (a key made in CodBrand → API keys), so the shop's CodBrand Admin gives
+ * the permission in CodBrand → Roles. `/me` → the resource's `not_granted` names it per access type (`permissions`: any
+ * one of the choices; a choice in brackets needs all of its permissions; `permission_labels`, the same rule named as
+ * CodBrand → Roles shows it, is shown in quotes, and the ids only where an older plugin sends no labels). A resource the
+ * key holds nothing on is not listed, so then no permission can be named.
+ */
+function whoGives(resource, missing) {
+  const rule = (access) => {
+    const g = (resource?.not_granted ?? []).find((n) => n?.access === access);
+    const labelled = g?.permission_labels != null;
+    return [].concat((labelled ? g.permission_labels : g?.permissions) ?? [])
+      .map((c) => [].concat(c).map((p) => (labelled ? `"${p}"` : p)).join(' + ')).filter(Boolean).join(' or ');
+  };
+  const named = missing.map((a) => rule(a) && `${a}: ${rule(a)}`).filter(Boolean);
+  return `the shop's CodBrand Admin gives ${named.length ? `the permission (${named.join('; ')})` : 'the permission'} in CodBrand → Roles, to the role behind the key ` +
+    '(a key kept to only some of its role\'s permissions is widened on its own form in CodBrand → API keys)';
+}
+
 /** The checks only the store can answer. Reads only; a failed read throws (it is never taken as "absent"). */
 async function storeGates(api, plan, record, path, catExists, errors, warnings) {
   const me = await api.get('me');
@@ -540,7 +560,7 @@ async function storeGates(api, plan, record, path, catExists, errors, warnings) 
     const r = res[slug];
     const scopes = r?.scopes || [];
     const missing = ['read', 'write'].filter((s) => !scopes.includes(s));
-    if (!r || missing.length) errors.push({ key: null, gate: 'door', message: `this key cannot ${missing.length ? missing.join(' + ') : 'use'} "${slug}" — the store owner ticks it on the key (wp-admin → the plugin's API page)` });
+    if (!r || missing.length) errors.push({ key: null, gate: 'door', message: `this key cannot ${missing.length ? missing.join(' + ') : 'use'} "${slug}" — ${whoGives(r, missing)}` });
     path[slug] = String(r?.path || slug.replace(/^product_/, 'product/'));
   }
   if (errors.some((e) => e.gate === 'door')) return; // without the scopes, the reads below are refused too

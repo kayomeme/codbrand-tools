@@ -25,7 +25,8 @@ step. The one library they carry, a JPEG codec, is included in `scripts/lib/vend
 
 ## What the product import will not do
 
-- publish a source's price, or a source's text as the store's copy — `import-apply.mjs` refuses both;
+- publish a source's price, or a source's text as the store's copy — `import-apply.mjs` refuses both, unless the merchant
+  says the source is their own shop, moving here: then its prices, texts and product names (the old links) are kept;
 - use another store's photos and text without the merchant's confirmation that they may;
 - upload a photo nobody reviewed, or one over the store's upload limit;
 - store a credential, or get past a site's human check: a person passes it in their own browser.

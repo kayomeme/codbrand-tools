@@ -12,7 +12,7 @@
  *   --publish   STATUS ONLY: publishes products this import already wrote, and sends each one's own current
  *               variations back (the shop's filter counts options on published products only, and publishing
  *               alone does not refresh it). It writes nothing else — a fix made in wp-admin during the draft
- *               review stays.
+ *               review stays. A product of the merchant's own shop: its old link is then opened, as a shopper would.
  *   --photos-only  PHOTOS ONLY, for products this import already wrote — after the photos were made again (a new
  *               size or ratio, a photo kept or excluded). Each photo of the last import is swapped for its new
  *               version wherever the store uses it: the featured photo, the gallery (the store's order; photos the
@@ -21,9 +21,11 @@
  *               the plan's photo checks run (images, photos).
  *
  * It REFUSES, before the first write, while any of these holds (all are listed at once):
- *   rights    a product from a retailer's own store (not a supplier platform) lacks rights_confirmed: true
+ *   rights    a product from a retailer's own store (not a supplier platform): own_shop is not answered, or it is
+ *             somebody else's shop and lacks rights_confirmed: true
  *   price     a product or variant has no retail price, or a price is the source's own price, or at/below cost × fx
  *   copy      the title or description is missing or is the source's text as-is; no language set
+ *             (own_shop: true — the merchant's own shop: its prices and texts pass as they are, in the same currency)
  *   images    an image is unreviewed, kept without alt text, over the size ceiling, or excluded without a reason;
  *             the same file is kept twice
  *   photos    the plan has no photo target, or a kept photo was not made at it by import-photos.mjs
@@ -47,7 +49,7 @@ import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { clapi, storeAccess } from './lib/clapi.mjs';
-import { checkPlan, pricesFor, productBody, variationsBody, storeVariants, activeIdx, slugify, targetOf, libraryIssues, boxRatio, photoLinks, asReplaceRow, galleryOrder, photoSwap, PHOTO_GATES } from './lib/plan.mjs';
+import { checkPlan, pricesFor, productBody, variationsBody, storeVariants, activeIdx, targetOf, libraryIssues, boxRatio, photoLinks, asReplaceRow, galleryOrder, photoSwap, PHOTO_GATES, ownShop, slugOf, fileBase, nameLost, oldLink, oldShopLinks } from './lib/plan.mjs';
 import { MAX_BYTES } from './lib/images.mjs';
 
 const argv = process.argv.slice(2);
@@ -66,6 +68,7 @@ const USAGE = 'usage: node import-apply.mjs <site-url> --key-file <key file> [--
 const NEEDED = ['products', 'media', 'categories', 'global_variations', 'product_variations', 'product_variants'];
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const short = (s) => createHash('sha1').update(s).digest('hex').slice(0, 12);
+const headerSafe = (s) => (/^[\x21-\x7e]+$/.test(s) ? s : short(s)); // a request header takes no Arabic letter
 const say = (s = '') => console.log(s);
 const fileBytes = (f) => { try { return statSync(join(DIR, f)).size; } catch { return null; } };
 
@@ -94,7 +97,7 @@ async function main() {
   const site = api.base.replace(/\/wp-json.*$/, '');
   record.site = record.site || site;
   if (record.site !== site) { console.error(`✗ record.json belongs to ${record.site}, not this store — use a separate import folder per store`); return 1; }
-  if (PUBLISH) return publishOnly(api, plan, record, saveRecord, site);
+  if (PUBLISH) return publishOnly(api, plan, sources, record, saveRecord, site);
 
   // ── 1. the plan's own gates — no network ──
   const errors = checkPlan(plan, sources, { fileBytes, maxBytes: MAX_BYTES, uploaded: (h) => Boolean(record.media?.[h]) });
@@ -104,9 +107,10 @@ async function main() {
   const path = {};
   const catExists = {};
   const warnings = [];
+  const found = { links: null }; // the store's link words, for products of the merchant's own shop
   const activePlan = { ...plan, products: plan.products.filter((p) => !p.skip) };
   try {
-    await storeGates(api, activePlan, record, path, catExists, errors, warnings);
+    await storeGates(api, activePlan, sources, record, path, catExists, errors, warnings, found);
   } catch (e) {
     errors.push({ key: null, gate: 'door', message: `${e.message} — the store's own checks could not run` });
   }
@@ -149,9 +153,10 @@ async function main() {
       if (catExists[c.slug]) continue;
       const img = c.image ? mediaFor[c.image] : null;
       say(`    category: create "${c.name}" (${c.slug})${c.description ? ', with a description' : ''}${img ? `, image ${basename(c.image)}` : ''}`);
+      if (ownShop(p, src) && nameLost(c.slug)) say(`    ! category link: ${nameLost(c.slug)}`);
       if (!DRY) {
         await api.post(path.categories, { name: c.name, slug: c.slug, ...(c.parent_slug ? { parent_slug: c.parent_slug } : {}),
-          ...(c.description ? { description: String(c.description) } : {}), ...(Number.isInteger(img) ? { img_id: img } : {}) }, `import-cat-${c.slug}`);
+          ...(c.description ? { description: String(c.description) } : {}), ...(Number.isInteger(img) ? { img_id: img } : {}) }, `import-cat-${headerSafe(c.slug)}`);
       }
       catExists[c.slug] = true;
       totals.categories++;
@@ -229,6 +234,7 @@ async function main() {
         saveRecord(); // the product exists now: a failure below must not lose its id
       }
     }
+    if (ownShop(p, src)) for (const line of ownShopLines(p, src, prices, found.links)) say(`    ${line}`);
     const productId = rec.product_id ?? '(new)';
 
     // its variations and priced combinations
@@ -287,6 +293,7 @@ async function main() {
       if (saleBack !== saleSent) problems.push(`sale price ${saleBack ?? 'none'}, sent ${saleSent ?? 'none'}`);
       if (gallery.join() !== sent.join()) problems.push(`gallery ${gallery.length} photo(s), sent ${sent.length}`);
       if (active.length && (Array.isArray(combos) ? combos.length : 0) !== chosen.length) problems.push(`${Array.isArray(combos) ? combos.length : '?'} combination(s), sent ${chosen.length}`);
+      if (back.slug && keptName(back.slug) !== keptName(body.slug) && !nameLost(body.slug)) problems.push(`slug "${keptName(back.slug)}", sent "${body.slug}"`);
       if (problems.length) totals.readBackFailed++;
       say(`    read back: ${back.status}, ${saleBack != null ? `${saleBack} (was ${back.regular_price})` : back.regular_price}, ${gallery.length} photo(s)${active.length ? `, ${chosen.length} combination(s)` : ''} ${problems.length ? `✗ ${problems.join('; ')}` : '✓'}`);
       say(`    look at it: ${back.url || `${site}/?post_type=product&p=${productId}&preview=true`}${back.url ? '' : '  (a draft: open it signed in to the store\'s admin)'}`);
@@ -296,6 +303,9 @@ async function main() {
     if (!DRY) { record.products[p.key] = rec; saveRecord(); }
   }
 
+  // An old link is an address on the old shop's DOMAIN: the same path opens here only for a visitor who reaches this store.
+  const oldHosts = new Set(activePlan.products.filter((p) => ownShop(p, sources[p.key])).map((p) => { try { return new URL(sources[p.key].url).host; } catch { return null; } }).filter((h) => h && h !== new URL(site).host));
+  for (const h of oldHosts) say(`\nold links reach this store only once ${h} points to it: the merchant moves that domain here${/\.myshopify\.com$/i.test(h) ? ' — a myshopify.com address stays with Shopify, so this is about the domain their customers know' : ''}.`);
   say(`\n${DRY ? 'DRY RUN — would write' : 'Written'}: ${totals.created} product(s) created as drafts, ${totals.updated} updated (status unchanged), ${totals.skipped} skipped · photos: ${totals.kept} kept of ${totals.candidates} candidates, ${totals.photosUploaded} ${DRY ? 'to upload' : 'uploaded'}, ${totals.photosReused} already in the store · ${totals.categories} categor${totals.categories === 1 ? 'y' : 'ies'}, ${totals.types} variation type(s) and ${totals.options} option(s) created · ${totals.combinations} combination(s)`);
   if (DRY) { say('DRY RUN: all checks pass; a real run would make exactly the writes above.'); return 0; }
   say(`record.json: ${recordPath}`);
@@ -313,7 +323,7 @@ async function main() {
  * alone does not refresh it. Nothing else is written, so a fix the merchant made in wp-admin during the draft review
  * stays (before, --publish re-applied the whole plan over it).
  */
-async function publishOnly(api, plan, record, saveRecord, site) {
+async function publishOnly(api, plan, sources, record, saveRecord, site) {
   const me = await api.get('me');
   const res = me.resources || {};
   const path = {};
@@ -343,10 +353,58 @@ async function publishOnly(api, plan, record, saveRecord, site) {
     saveRecord();
     published++;
     say(`    ${back.status === 'publish' ? '✓ published' : `✗ the store says "${back.status}"`}${rows.length ? ', its own variations sent back for the shop filter' : ''}: ${back.url || `${site}/?post_type=product&p=${rec.product_id}`}`);
+    const old = sources[p.key] && ownShop(p, sources[p.key]) && back.url ? oldLink(p, sources[p.key], null) : null;
+    if (old) say(`    ${await visitOldLink(site, old.path, back.url)}`);
   }
   if (notYet.length) say(`\nNot imported yet (run without --publish first): ${notYet.join(', ')}`);
   say(`\n${DRY ? 'DRY RUN — would publish' : 'Published'}: ${published} product(s).`);
   return notYet.length ? 1 : 0;
+}
+
+/** A slug as the store keeps it, readable and comparable: decoded, small letters, one hyphen in a row. */
+const keptName = (s) => { let t = String(s); try { t = decodeURIComponent(t); } catch { /* not encoded */ } return t.toLowerCase().replace(/-+/g, '-').replace(/^-|-$/g, ''); };
+
+/**
+ * What the run says about a product of the merchant's own shop: whether its old link will open here, and a crossed-out
+ * price of the old shop that this plan does not carry over. Named, never refused: the merchant decides both.
+ */
+function ownShopLines(p, src, prices, links) {
+  const lines = [];
+  const old = oldLink(p, src, links);
+  if (old) {
+    lines.push(old.opens ? `old link: ${old.path} → opens here, once published`
+      : old.opens === false ? `! old link: ${old.path} will NOT open here: ${old.why.join('; ')}`
+        : `old link: ${old.path} — not checked: this key cannot read the store's link words (store_settings); open it after --publish`);
+  }
+  const inside = oldShopLinks(p, src);
+  if (inside.length) lines.push(`! links in the text into the old shop: ${inside.join(', ')} — make each one a link of this store, or take it out`);
+  const byVid = new Map(src.variants.map((v) => [v.vid, v]));
+  const sold = (p.options.length ? storeVariants(p) : p.variants).map((v) => byVid.get(v.vid)).filter(Boolean);
+  const was = sold.map((v) => v.compare_at).filter((x) => x != null);
+  const saving = prices.sale_price != null ? prices.regular_price - prices.sale_price : 0;
+  const range = was.length ? (Math.min(...was) === Math.max(...was) ? `${was[0]}` : `${Math.min(...was)} to ${Math.max(...was)}, by variant,`) : null;
+  if (range && !saving) lines.push(`! crossed-out price: ${range} on the old shop, none here — set price.compare_at if the merchant keeps it`);
+  else if (range) {
+    const pays = new Map((prices.variants || []).map((v) => [v.vid, v.pays]));
+    const off = sold.filter((v) => Math.abs((pays.get(v.vid) ?? prices.sale_price) - v.price) < 0.005 && Math.abs((v.compare_at ?? v.price) - v.price - saving) > 0.005);
+    if (off.length) lines.push(`! crossed-out price: ${range} on the old shop; this store takes ONE saving (${Math.round(saving * 100) / 100}) off every variant, so ${off.length} of ${sold.length} variant(s) show another one`);
+  }
+  return lines;
+}
+
+/** Open a product's old address on the store, as a shopper who kept the link would, and say where it leads. */
+async function visitOldLink(site, path, url) {
+  const name = (u) => { try { return decodeURIComponent(u.pathname).replace(/\/+$/, ''); } catch { return u.pathname; } };
+  try {
+    const r = await fetch(site + encodeURI(path), { headers: { Accept: 'text/html', 'User-Agent': 'Mozilla/5.0 (compatible; codbrand-tools product import)' }, signal: AbortSignal.timeout(30000) });
+    await r.body?.cancel();
+    const at = new URL(r.url);
+    if (at.host !== new URL(site).host) return `old link ${path} — not checked: the visit was sent to ${at.host}`;
+    if (r.ok && name(at) === name(new URL(url))) return `✓ old link ${path} opens this product`;
+    if (r.ok) return `✗ old link ${path} opens another page here: ${name(at) || '/'}`;
+    if (r.status === 404 || r.status === 410) return `✗ old link ${path} does not open (HTTP ${r.status}) — the dry run says why`;
+    return `old link ${path} — not checked: the store answered HTTP ${r.status}`;
+  } catch (e) { return `old link ${path} — not checked: ${e.message}`; }
 }
 
 /**
@@ -369,7 +427,7 @@ async function uploadKept(api, path, p, src, record, totals) {
     let m = record.media[hash];
     if (m) { already++; totals.photosReused++; }
     if (!m && !DRY) {
-      const body = { filename: `${p.copy.slug || slugify(p.copy.title)}-${String(n + 1).padStart(2, '0')}.jpg`, data_base64: bytes.toString('base64'), alt: img.alt, title: img.alt };
+      const body = { filename: `${fileBase(p, src)}-${String(n + 1).padStart(2, '0')}.jpg`, data_base64: bytes.toString('base64'), alt: img.alt, title: img.alt };
       const row = await api.post(path.media, body, `import-media-${hash.slice(0, 32)}`);
       m = record.media[hash] = { id: row.id, url: row.url };
       totals.photosUploaded++;
@@ -552,7 +610,7 @@ function whoGives(resource, missing) {
 }
 
 /** The checks only the store can answer. Reads only; a failed read throws (it is never taken as "absent"). */
-async function storeGates(api, plan, record, path, catExists, errors, warnings) {
+async function storeGates(api, plan, sources, record, path, catExists, errors, warnings, found) {
   const me = await api.get('me');
   const res = me.resources || {};
   await listingRatioCheck(api, plan, res, warnings);
@@ -565,6 +623,8 @@ async function storeGates(api, plan, record, path, catExists, errors, warnings) 
   }
   if (errors.some((e) => e.gate === 'door')) return; // without the scopes, the reads below are refused too
   errors.push(...(await openapiCheck(api, path)));
+  const own = (plan.products || []).filter((p) => sources[p.key] && ownShop(p, sources[p.key]));
+  if (own.length) await ownShopGates(api, plan, own, sources, me, path, errors, warnings, found);
 
   const catSlugs = new Set();
   for (const p of plan.products || []) {
@@ -580,7 +640,7 @@ async function storeGates(api, plan, record, path, catExists, errors, warnings) 
 
   for (const p of plan.products || []) {
     if (record.products[p.key]?.product_id || !p.copy?.title) continue;
-    const slug = p.copy.slug || slugify(p.copy.title);
+    const slug = slugOf(p, sources[p.key] || {});
     const taken = await api.get(path.products, { slug });
     if (Array.isArray(taken) && taken.length) errors.push({ key: p.key, gate: 'door', message: `slug "${slug}" already belongs to product ${taken[0].id} ("${taken[0].title}") — choose another copy.slug` });
   }
@@ -598,6 +658,54 @@ async function storeGates(api, plan, record, path, catExists, errors, warnings) 
   const lib = libraryIssues(plan, store);
   errors.push(...lib.errors);
   warnings.push(...lib.warnings);
+}
+
+/**
+ * For products of the merchant's own shop: the store's own currency (their prices are kept as they are, so the plan's
+ * store.currency must be the real one), and the word before each kind of link (an old link opens only at the same word).
+ */
+async function ownShopGates(api, plan, own, sources, me, path, errors, warnings, found) {
+  const res = me.resources || {};
+  const can = (slug) => (res[slug]?.scopes || []).includes('read');
+  if (can('stores') && plan.store?.currency) {
+    const stores = await api.get(String(res.stores.path || 'stores'));
+    const id = Number(me.store_scope) || 1; // an unbound key writes into store 1
+    const code = (Array.isArray(stores) ? stores : []).find((s) => Number(s.id) === id)?.currency_code;
+    if (code && code.toUpperCase() !== String(plan.store.currency).trim().toUpperCase()) {
+      errors.push({ key: null, gate: 'price', message: `this store sells in ${code}, the plan says ${plan.store.currency} — correct store.currency, then check every price with the merchant` });
+    }
+  }
+  // The words: the store says them (`links`); a plugin from before they could be chosen does not, and a published
+  // item's own url then shows them.
+  const settings = can('store_settings') ? await api.get(String(res.store_settings.path || 'store_settings')) : null;
+  const wordIn = async (door) => {
+    const list = await api.get(door, { per_page: 20 });
+    const url = (Array.isArray(list) ? list : []).find((x) => x.url)?.url;
+    return url ? decodeURIComponent(new URL(url).pathname).split('/').filter(Boolean).slice(0, -1).join('/') : null;
+  };
+  found.links = settings?.links || null;
+  if (!found.links) {
+    const product = (await wordIn(path.products)) ?? (settings ? 'product' : null);
+    if (product != null) found.links = { product_link_word: product, collection_link_word: await wordIn(path.categories) };
+  }
+  if (!found.links) return;
+  const shopify = own.some((p) => sources[p.key].handle);
+  const categories = found.links.collection_link_word;
+  // Said here and not only in the list of writes: a run refused for another reason stops before that list.
+  const here = found.links.product_link_word || 'product';
+  const differs = new Map(); // the old shop's word -> how many products
+  for (const p of own) {
+    const path = oldLink(p, sources[p.key], found.links)?.path;
+    const word = path?.split('/').filter(Boolean).slice(0, -1).join('/');
+    if (path && word !== here) differs.set(word, (differs.get(word) || 0) + 1);
+  }
+  for (const [word, n] of differs) warnings.push(`the store's products open at /${here}/, the old shop's at /${word ? `${word}/` : ''}: the old links of ${n} product(s) will not open here`);
+  const cats = shopify && categories && categories !== 'collections';
+  if (cats) warnings.push(`the store's categories open at /${categories}/, the old shop's collections at /collections/: their old links will not open here`);
+  if (cats || differs.size) {
+    warnings.push(settings?.links ? 'the merchant can give this store the old shop\'s words (Store → Links structure in the admin, or /docs/store_settings). Links this store already gave out then stop working, and nothing redirects them: they decide it, before this import'
+      : 'this store\'s plugin version has fixed link words: the old links open only after an update that lets the merchant choose them');
+  }
 }
 
 /**

@@ -4,7 +4,7 @@ Four steps, and the second one is yours:
 
 ```
 1. FETCH    node scripts/import-fetch.mjs …        source → product-import/ (facts, photos under the upload ceiling, plan.json)
-2. REVIEW   you + the merchant fill plan.json      prices · copy · photos · the photo target · variations · category · rights
+2. REVIEW   you + the merchant fill plan.json      prices · copy · photos · the photo target · variations · category · whose shop it is
 3. PHOTOS   node scripts/import-photos.mjs         every kept photo at ONE format, ratio and size (local; nothing sent)
 4. APPLY    node scripts/import-apply.mjs …        plan.json → the store, as DRAFTS; then --publish (status only)
 ```
@@ -49,9 +49,8 @@ A URL that needs a browser is listed with the reason; the others are fetched in 
 
 CJdropshipping, AliExpress and Alibaba are **supplier platforms**: their photos and descriptions are provided
 so their products can be resold. A Shopify or WooCommerce store, or a brand's own site, is a **retailer**: its
-photos and text are usually its own work. For a retailer's product the plan has `rights_confirmed: null`, and
-the import refuses it until the merchant tells you they may use that store's photos and text (their own
-store, a brand they are authorised to resell, written permission). Ask; never set it yourself.
+photos and text are usually its own work. For a retailer's product the plan asks two things, and the import refuses
+it until the merchant has answered (see "Whose shop it is"). Ask; never answer for them.
 
 Every platform's terms still apply to the merchant. CJ's User Agreement, for example, says its content belongs
 to CJ or its suppliers and forbids crawlers that take data without authorisation; its official API (route
@@ -126,9 +125,26 @@ Windows' built-in imaging. A photo nothing could shrink is excluded and named.
 
 Work through `plan.json` product by product. Values in the store's language, for the store's country.
 
-### Rights — `rights_confirmed` (retailer sources only)
+### Whose shop it is — `own_shop`, `rights_confirmed` (retailer sources only)
 
-`true` only after the merchant confirms they may use that store's photos and text. See "Supplier or retailer".
+| the merchant says | `own_shop` | what it changes |
+|---|---|---|
+| "it is MY shop, I am moving it here" | `true` | the product keeps its name in the address, its prices and its texts |
+| "it is somebody else's, and I may use their photos and text" (a brand they resell, written permission) | `false`, with `rights_confirmed: true` | nothing: every rule below applies |
+| nothing about it | leave `null` and ask | the import refuses |
+
+**Moving their own shop: the links.** Google, ads and customers hold addresses like `/products/black-hoodie-v2`. The same
+address opens here when three things hold, and the dry run says it product by product:
+
+- the product keeps that name: with `own_shop: true` the slug is the Shopify handle, so leave `copy.slug` empty. From a shop that
+  is not on Shopify, set `copy.slug` to the last part of its address (the dry run names it);
+- this store puts the same word before it (`/products/`). The merchant decides a change of word, before the import: links this
+  store already gave out then stop working;
+- the old shop's domain points to this store. The merchant does that where the domain is managed.
+
+`→ will NOT open here` names the reason. Tell the merchant about each one before the real run: some cannot be fixed (an accent
+in the name). Give out the `url` the store returns, never an address you put together. An address that passes through a
+collection (`/collections/hoodies/products/black-hoodie-v2`) is another one: open one here before saying it works.
 
 ### Photos — `images[]`: `decision`, `reason`, `alt`, and `featured`
 
@@ -158,7 +174,11 @@ too — suppliers mislabel colours ("Lavande" that is violet); the value's `titl
 
 ### Copy — `copy`
 
-Write it from the facts in `source/<key>.json`; **never paste the source's text**, and never invent a fact (a
+**Their own shop (`own_shop: true`):** copy its title and description as they are (`facts.title`, `facts.description_html`),
+unless the merchant wants them changed; write only what is missing. Photos inside the description must come out
+(they sit on the old shop's server, and go when it closes), and the dry run lists its links into the old shop.
+
+**Every other source:** write it from the facts in `source/<key>.json`; **never paste the source's text**, and never invent a fact (a
 material, a size, a certification) that is not there. `import-apply.mjs` refuses the source's title as-is and a
 description that repeats the source's (half or more of its three-word runs). Sources come in any language
 (AliExpress answers in the visitor's): translate the facts, do not copy them.
@@ -167,7 +187,7 @@ description that repeats the source's (half or more of its three-word runs). Sou
 |---|---|
 | `language` | the locale the copy is written in (`fr_FR`, `ar`, `en_GB` …). Or set `store.language` once |
 | `title` | what it is, plainly, plus the one detail that sells it. No supplier codes, no platform names, no brand the merchant does not own |
-| `slug` | a-z, 0-9 and "-". Required when the title is in a non-Latin script |
+| `slug` | a-z, 0-9 and "-". Required when the title is in a non-Latin script. Their own shop: leave it empty, the old name is kept |
 | `short_description` | one or two sentences beside the price (HTML) |
 | `long_description` | the description tab (HTML): what it is, who it is for, how it feels and fits |
 | `specs_html` | the facts as a list (HTML) — material, fit, dimensions — shown in the "Specifications" tab |
@@ -186,7 +206,7 @@ contradicts.
 
 **The merchant decides the prices.** Propose, show your reasoning, and wait for their word. The source's price
 in `source/<key>.json` is there for this decision only and is never a store price: a supplier's COST
-(without shipping), or a retailer's own selling price. Three ways to set them, per product:
+(without shipping), or a retailer's own selling price. The one exception is the merchant's own shop, below. Three ways to set them, per product:
 
 - `price.price` — one selling price for every variant; `price.compare_at` — the crossed-out price (optional);
 - `variant_prices` — `{ "<vid>": { "price": 449 } }` for the variants that differ;
@@ -196,9 +216,14 @@ in `source/<key>.json` is there for this decision only and is never a store pric
   the source's currency — one number, or one per currency: `{ "USD": 10.1, "MAD": 1 }` (products from
   different sources arrive in different currencies).
 
-A price equal to the source's own price is always refused. With `fx` set, a supplier price at or below
+A price equal to the source's own price is refused. With `fx` set, a supplier price at or below
 cost × fx is refused too. The store shows the saving as the difference between the crossed-out price and the
 price paid; `import-apply.mjs` does the arithmetic so each variant sells at exactly your price.
+
+**Their own shop (`own_shop: true`):** its prices are the merchant's, so they are kept: `price.price` (and `variant_prices` where
+they differ) from `source/<key>.json`, and `price.compare_at` from the variants' `compare_at`. Set `store.currency`: a price is
+kept as it is only in the same currency, otherwise convert it with the merchant. The store takes one saving for all
+variants; the dry run says which ones show another crossed-out price than before.
 
 ### Category — `category`
 
@@ -206,7 +231,8 @@ price paid; `import-apply.mjs` does the arithmetic so each variant sells at exac
 "description"?, "image"? }]` for new ones, parents first — `description` is plain text (the store strips other
 tags), `image` is the file of one of this product's kept photos (its upload is reused). Several products may list
 the same new category: the first creates it, the others use it. The source's category is a hint, not the store's
-taxonomy.
+taxonomy. Their own shop: a new category's `slug` is the collection's name in its old address (the last part of
+`/collections/summer-hoodies`), so that link is kept too.
 
 ### Leaving a product out — `skip`
 
@@ -328,7 +354,8 @@ page's markup: a swatch can point at the right photo and still draw nothing.
 
 **`--publish` changes the status and nothing else.** It publishes the products this import wrote and sends each
 one's own current variations back, as they are (the shop's filter counts options only on published products, and
-publishing alone does not refresh it). A fix the merchant made in wp-admin during the review stays. A run without
+publishing alone does not refresh it). For a product of the merchant's own shop it then opens the old link and says where
+it leads (`✗` = it does not open: tell the merchant). A fix the merchant made in wp-admin during the review stays. A run without
 `--publish` updates what the plan says — it would overwrite such a fix — so after the merchant edits a product in
 wp-admin, publish it with `--publish --only <its key>` instead of applying again.
 
@@ -364,7 +391,10 @@ media id — the import deletes nothing; the merchant removes them in the media 
 | `needs a browser` (in fetch) | the source cannot be read by a plain fetch | capture it (above) |
 | `HTTP 403 from the HOST` | the store's host or CDN refused before the store saw it: a burst, or a large body | wait a minute, run again (it resumes); photos are already under the ceiling |
 | `429` | the key's rate limit | the script waits and retries by itself |
-| `rights_confirmed` | a retailer's product, not yet confirmed | ask the merchant |
+| `own_shop is not answered` | nobody said whose shop the product comes from | ask the merchant (see "Whose shop it is") |
+| `rights_confirmed` | somebody else's shop, and the merchant has not said they may use its content | ask the merchant |
+| `… is the old shop's price in USD, and this store sells in MAD` | their own price, in another currency | convert it with the merchant |
+| `! old link: … will NOT open here` (a warning) | the address Google, ads and customers hold is not found on this store | the line names the reason; tell the merchant before the real run |
 | `the API key must not be on the command line` | the key was given as an argument | put it in a key file (`--key-file`), or set `CL_API_KEY` |
 | `is dropped but has N values — set keep_value` | a dropped option would keep its first variant | name the value the store sells |
 | `value "…" has no variant left to sell` | that value only exists with a value `keep_value` left out | exclude it (`include: false`), or keep another value |

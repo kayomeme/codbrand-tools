@@ -36,14 +36,14 @@ export function reviewHtml(plan, sources) {
     <section>
       <h2>${esc(s.facts.title)}</h2>
       <p class="meta">${esc(PLATFORM[s.platform] || s.platform)} · ${esc(s.pid)}${s.product_sku ? ` · SKU ${esc(s.product_sku)}` : ''} · ${esc(ROUTE[s.route] || s.route)}${s.url ? ` · <a href="${esc(s.url)}">source page</a>` : ''}</p>
-      ${s.supplier ? '' : '<p class="warn">A retailer\'s own content — use it only if the merchant confirms they may (rights_confirmed).</p>'}
+      ${s.supplier ? '' : '<p class="warn">A retailer\'s own content — ask the merchant: their own shop (own_shop: true), or somebody else\'s that they may use (own_shop: false, rights_confirmed: true)?</p>'}
       ${s.facts.moq > 1 ? `<p class="warn">Minimum order on the source: ${esc(s.facts.moq)}.</p>` : ''}
       ${s.facts.notes?.length ? `<p class="warn">The source's caveats — the copy must carry them:</p><ul>${s.facts.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
       <p class="meta">${esc(s.facts.category_path.join(' › '))}${s.facts.brand ? ` · brand: ${esc(s.facts.brand)}` : ''}${s.facts.material.length ? ` · material: ${esc(s.facts.material.join(', '))}` : ''}</p>
       <p class="meta">${s.options.map((o) => `${esc(o.name)}: ${esc(o.values.join(', '))}`).join('<br>')}</p>
-      <p class="cost">Source ${s.price.kind === 'cost' ? 'cost' : 'price'} ${esc(s.price.min)}${s.price.max != null && s.price.max !== s.price.min ? `–${esc(s.price.max)}` : ''} ${esc(s.price.currency || '')} — reference for pricing, never shown to shoppers</p>
+      <p class="cost">Source ${s.price.kind === 'cost' ? 'cost' : 'price'} ${esc(s.price.min)}${s.price.max != null && s.price.max !== s.price.min ? `–${esc(s.price.max)}` : ''} ${esc(s.price.currency || '')} — reference for pricing${s.supplier ? ', never shown to shoppers' : '; a store price only when the shop is the merchant\'s own'}</p>
       ${specs ? `<details><summary>Specifications (facts to rewrite)</summary>${specs}</details>` : ''}
-      ${s.facts.description_text ? `<details><summary>The source's description (facts to rewrite — never publish as-is)</summary><pre>${esc(s.facts.description_text)}</pre></details>` : ''}
+      ${s.facts.description_text ? `<details><summary>The source's description (${s.supplier ? 'facts to rewrite — never publish as-is' : 'facts to rewrite; published as it is only when the shop is the merchant\'s own'})</summary><pre>${esc(s.facts.description_text)}</pre></details>` : ''}
       <div class="grid">${imgs}</div>
     </section>`;
   }).join('');

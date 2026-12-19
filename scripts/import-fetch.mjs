@@ -141,7 +141,8 @@ async function main() {
     const amb = e.variants.filter((v) => !Array.isArray(v.source_values)).length;
     const dropped = e.options.filter((o) => o.drop).map((o) => o.source_name);
     console.log(`• ${src.facts.title}  [${e.key}]`);
-    console.log(`    from: ${PLATFORM[src.platform] || src.platform}, by ${ROUTE[src.route] || src.route}${src.supplier ? '' : ' — a RETAILER\'s own content: the merchant must confirm they may use it (rights_confirmed)'}`);
+    console.log(`    from: ${PLATFORM[src.platform] || src.platform}, by ${ROUTE[src.route] || src.route}${src.supplier ? '' : ' — a RETAILER\'s own content: ask the merchant whose shop it is. Theirs, moving here: own_shop: true. Somebody else\'s: own_shop: false, and they confirm they may use it (rights_confirmed)'}`);
+    if (src.handle) console.log(`    its name in the shop's address: ${src.handle} — kept as the link here when the shop is the merchant's own`);
     const follows = src.image_option ? `; photo follows ${src.image_option}` : e.photo_option ? `; photos change with more than one option — each ${e.photo_option} is linked to its first variant's photo (check them in the dry run)` : '';
     console.log(`    ${src.variants.length} variant(s)${src.options.length ? ` — ${src.options.map((o) => `${o.name}: ${o.values.length}`).join(', ')}` : ''}${follows}${dropped.length ? `; dropped by default (one value): ${dropped.join(', ')}` : ''}${amb ? `; ${amb} to resolve by hand` : ''}`);
     // the same file at two URLs: a copy found now starts excluded, but a decision made before stays — copies kept
@@ -157,10 +158,12 @@ async function main() {
     if (small.length) console.log(`    under ${minEdge} px on the long edge (${small.length}): ${small.map((i) => `${i.file} ${i.shrink.from.width}×${i.shrink.from.height}`).join(', ')}`);
     for (const f of failed) console.log(`    ✗ ${f.url}: ${f.error}`);
     const pr = src.price;
-    console.log(`    source ${pr.kind === 'cost' ? 'cost' : 'price'} ${pr.min ?? '?'}${pr.max != null && pr.max !== pr.min ? `–${pr.max}` : ''} ${pr.currency || '(currency unknown)'} — reference only; never a store price`);
+    console.log(`    source ${pr.kind === 'cost' ? 'cost' : 'price'} ${pr.min ?? '?'}${pr.max != null && pr.max !== pr.min ? `–${pr.max}` : ''} ${pr.currency || '(currency unknown)'} — reference only; ${src.supplier ? 'never a store price' : 'a store price only when the shop is the merchant\'s own'}`);
+    const was = src.variants.map((v) => v.compare_at).filter((x) => x != null);
+    if (was.length) console.log(`    crossed-out price ${Math.min(...was)}${Math.max(...was) !== Math.min(...was) ? `–${Math.max(...was)}` : ''} on ${was.length} of ${src.variants.length} variant(s)`);
     if (src.facts.moq > 1) console.log(`    ⚠ minimum order on the source: ${src.facts.moq} — check it can be bought one at a time before selling it`);
   }
-  console.log(`\nNext: open review.html, then fill plan.json (prices, copy, image decisions, the photo target, variations${unique.some((p) => !p.supplier) ? ', rights' : ''}), run import-photos.mjs, then import-apply.mjs.`);
+  console.log(`\nNext: open review.html, then fill plan.json (prices, copy, image decisions, the photo target, variations${unique.some((p) => !p.supplier) ? ', whose shop it is' : ''}), run import-photos.mjs, then import-apply.mjs.`);
   console.log(`Every image is at most ${kb(MAX_BYTES)}. A photo under ${minEdge} px on its long edge, as the source offers it, is listed above and shown in red in review.html.`);
   return 0;
 }

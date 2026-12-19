@@ -6,13 +6,14 @@
 //   {
 //     schema: 'product/1', platform, route: 'api' | 'fetch' | 'page', supplier: true | false,
 //     pid, product_sku, url, fetched_at,
+//     handle: the product's name in its address on a Shopify shop (absent elsewhere),
 //     facts:  { title, description_text, description_html, category_path[], specs[{name,value}], material[],
 //               packing[], properties[], weight_g, hs_code, brand, moq,
 //               notes[] },                                                   <- for the REWRITE, never as-is
 //     price:  { kind: 'cost' | 'retail', currency, min, max },              <- reference only, never a price
 //     options: [{ name, values[] }],
 //     image_option: <option whose value decides the photo> | null,
-//     variants: [{ vid, sku, key, values[] | null, price, image, ambiguous, candidates? }],
+//     variants: [{ vid, sku, key, values[] | null, price, compare_at? (a crossed-out price above it), image, ambiguous, candidates? }],
 //     images:   [{ url, roles[] ('main'|'gallery'|'variant'|'description'), values[], combos[][] }]
 //   }
 //
@@ -203,7 +204,7 @@ function compositions(parts, n) {
  * that is split here. Prices are the SOURCE's figures: `priceKind` says whether they are a supplier's cost
  * or another store's retail price.
  */
-export function buildProduct({ platform, route, pid, productSku, url, title, descriptionHtml = '', categoryPath = [],
+export function buildProduct({ platform, route, pid, productSku, url, handle, title, descriptionHtml = '', categoryPath = [],
   specs = [], material, packing, properties, weight, hsCode, brand, moq, optionNames = [], currency = null,
   priceKind, price = {}, mainImage, gallery = [], rawVariants = [] }) {
   const needSplit = rawVariants.some((v) => !Array.isArray(v.values));
@@ -216,6 +217,7 @@ export function buildProduct({ platform, route, pid, productSku, url, title, des
       key: String(v.key ?? (Array.isArray(v.values) ? v.values.join(' / ') : '')),
       values: s.values,
       price: num(v.price),
+      ...(num(v.compareAt) > num(v.price) ? { compare_at: num(v.compareAt) } : {}),
       image: cleanUrl(v.image, url),
       ambiguous: s.ambiguous,
       ...(s.candidates ? { candidates: s.candidates } : {}),
@@ -270,6 +272,7 @@ export function buildProduct({ platform, route, pid, productSku, url, title, des
     pid: String(pid),
     product_sku: String(productSku ?? ''),
     url: url || null,
+    ...(handle ? { handle: String(handle) } : {}),
     fetched_at: new Date().toISOString(),
     facts: {
       title: String(title ?? '').trim(),

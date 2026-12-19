@@ -4,10 +4,11 @@
 //
 // The plan is where each JUDGEMENT is recorded — retail price, rewritten copy, keep/exclude per image, the one
 // ratio and size every photo is made at, how each source option maps onto the store's variation library, and
-// (for a retailer's content) the merchant's confirmation that they may use it. `checkPlan` refuses until every one is made; that is the point of the
+// (for a retailer's content) whose shop it is and the merchant's confirmation that they may use it. `checkPlan` refuses until every one is made; that is the point of the
 // file. A rule written only in prose can be skipped; this one cannot.
 
 import { createHash } from 'node:crypto';
+import { descriptionImages } from './product.mjs';
 
 export const PLAN_KIND = 'import-plan/1';
 export const GV_TYPES = ['buttons', 'colorbox', 'images', 'selectbox'];
@@ -82,8 +83,9 @@ export function productEntry(src, images) {
     platform: src.platform,
     pid: src.pid,
     source_file: `source/${key}.json`,
-    // A retailer's own photos and text are not provided for reselling: the merchant must say they may use them.
-    ...(src.supplier ? {} : { rights_confirmed: null }),
+    // A retailer's own photos and text are not provided for reselling: the merchant must say they may use them — or
+    // that the shop is their own, which keeps its links, prices and texts (ownShop).
+    ...(src.supplier ? {} : { own_shop: null, rights_confirmed: null }),
     // The description's caveats (facts.notes) must reach the copy: refused until notes_checked is true.
     ...(src.facts?.notes?.length ? { notes_checked: null } : {}),
     copy: { language: null, title: null, slug: null, short_description: null, long_description: null, specs_html: null },
@@ -143,7 +145,7 @@ export function mergePlan(plan, entries) {
     const kept = (k) => (k in old ? { [k]: old[k] } : {});
     out.products[i] = { ...e, copy: old.copy, price: old.price, variant_prices: old.variant_prices,
       category: old.category, featured: old.featured ?? e.featured,
-      ...kept('rights_confirmed'), ...kept('notes_checked'), ...kept('skip'), ...kept('skip_reason'), ...kept('kept_sheet'),
+      ...kept('own_shop'), ...kept('rights_confirmed'), ...kept('notes_checked'), ...kept('skip'), ...kept('skip_reason'), ...kept('kept_sheet'),
       photo_option: old.photo_option ?? e.photo_option,
       options: e.options.map((o) => old.options.find((x) => x.source_name === o.source_name) ?? o),
       variants: e.variants.map((v) => old.variants.find((x) => x.vid === v.vid) ?? v) };
@@ -173,6 +175,73 @@ export const COPY_LIMIT = 0.5;
 export function slugify(s) {
   return String(s ?? '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '')
     .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/, '');
+}
+
+// ── the merchant's own shop ───────────────────────────────────────────────────────────────────────
+
+/**
+ * Is this product from a shop the MERCHANT owns (they move it here)? Then its prices and texts are theirs, and its name
+ * in the address is kept, so links that Google, ads and customers hold keep working. Only the merchant can say it: a
+ * shop whose content they may use (rights_confirmed) is not their shop. Never true for a supplier's product.
+ */
+export const ownShop = (p, src) => p?.own_shop === true && !src?.supplier;
+
+/** The product's slug: the one written in the plan, else (their own shop) its Shopify handle, else made from the title. */
+export const slugOf = (p, src) => p.copy?.slug || (ownShop(p, src) && src.handle) || slugify(p.copy?.title);
+
+/** The start of a photo's file name: plain letters only, whatever script the slug is in. */
+export const fileBase = (p, src) => slugify(slugOf(p, src)) || slugify(p.copy?.title) || p.key.toLowerCase();
+
+// What a slug may hold when it is an address the shop already has: letters and digits of any script, "_" and "-".
+const KEPT_SLUG = /^[\p{L}\p{M}\p{N}_-]*[\p{L}\p{N}][\p{L}\p{M}\p{N}_-]*$/u;
+
+/**
+ * Why the store cannot answer at this exact name, or null. Measured 19-12-2026: it saves a name without its Latin accents
+ * and looks it up with them, so the old address is not found; and it keeps 200 characters of the encoded name (an
+ * Arabic letter takes 6). Other scripts, "_" and "--" open.
+ */
+export function nameLost(name) {
+  if (/[^\x00-\x7f]/.test(name) && [...name.normalize('NFC')].some((c) => c > '\x7f' && /\p{Script=Latin}/u.test(c))) return `the store keeps "${name}" without its accents, and its old address is then not found`;
+  if (encodeURIComponent(name).length > 200) return `"${name}" is too long for the store in this script, which cuts it`;
+  return null;
+}
+
+/**
+ * The product's address on the merchant's old shop, and whether the same address opens it here once it is published.
+ * `links` is the store's own words (GET store_settings), or null when they could not be read — then only what the name
+ * itself settles is said. -> null (the source has no address of its own) or { path, opens: true | false | null, why[] }
+ */
+export function oldLink(p, src, links) {
+  let path = src.handle ? `/products/${src.handle}` : null;
+  if (!path) { try { path = decodeURIComponent(new URL(src.url).pathname).replace(/\/+$/, ''); } catch { /* no address */ } }
+  if (!path) return null;
+  const parts = path.split('/').filter(Boolean);
+  const name = parts.pop();
+  const word = parts.join('/');
+  const why = [];
+  const slug = slugOf(p, src);
+  const here = links ? links.product_link_word || 'product' : null;
+  if (here != null && here !== word) why.push(`the store's product links start with /${here}/, the old shop's with /${word}/`);
+  if (slug !== name) why.push(p.copy?.slug ? `copy.slug is "${slug}", the old name is "${name}"` : `the slug would be "${slug}" — set copy.slug "${name}"`);
+  else if (nameLost(name)) why.push(nameLost(name));
+  return { path, opens: why.length ? false : here == null ? null : true, why };
+}
+
+/** Links in the texts of a product of their own shop that lead into the old shop: the paths, once each. */
+export function oldShopLinks(p, src) {
+  const out = new Set();
+  let at;
+  try { at = new URL(src.url); } catch { return []; }
+  for (const html of [p.copy?.long_description, p.copy?.short_description]) {
+    for (const [, , href] of String(html || '').matchAll(/<a\b[^>]*?\bhref\s*=\s*(["'])(.*?)\1/gis)) {
+      if (!href || href.startsWith('#')) continue;
+      try {
+        const u = new URL(href.replace(/&amp;/g, '&'), at);
+        if (u.host === at.host && /^https?:$/.test(u.protocol)) out.add(u.pathname);
+      } catch { /* not a link */ }
+    }
+  }
+  return [...out];
 }
 
 // ── options and variants ──────────────────────────────────────────────────────────────────────────
@@ -255,7 +324,7 @@ export function pricesFor(p, src, pricing = {}) {
     const where = b.vid ? `variant ${b.sku || b.vid}` : 'the product';
     if (b.base == null || !isNum(b.base)) { if (unpriced.length < bases.length) errors.push(`no retail price for ${where} — set it in variant_prices, or set price.price`); continue; }
     if (b.base <= 0) errors.push(`${where}: price ${b.base} must be above 0`);
-    if (b.srcPrice != null && Math.abs(b.base - b.srcPrice) < 0.005) {
+    if (b.srcPrice != null && Math.abs(b.base - b.srcPrice) < 0.005 && !ownShop(p, src)) {
       errors.push(`${where}: ${b.base} is the source's own ${isCost ? 'cost' : 'selling'} price, not this store's retail price`);
     }
     if (isCost && b.srcPrice != null && fx != null && b.base <= b.srcPrice * fx) {
@@ -289,6 +358,13 @@ export function pricesFor(p, src, pricing = {}) {
   };
 }
 
+/** The plan's prices that are the old shop's own, as they are (for the currency check). */
+function ownPrices(p, src, prices) {
+  const by = new Map(src.variants.map((v) => [v.vid, v.price]));
+  const pays = prices.variants?.length ? prices.variants.map((v) => [v.pays, by.get(v.vid)]) : [[prices.sale_price ?? prices.regular_price, src.price?.min]];
+  return pays.filter(([a, b]) => a != null && b != null && Math.abs(a - b) < 0.005).map(([a]) => a);
+}
+
 // ── the gates ─────────────────────────────────────────────────────────────────────────────────────
 
 /**
@@ -314,25 +390,48 @@ export function checkPlan(plan, sources, ctx = {}) {
     if (!src) { err(p.key, 'plan', `no fetched source for ${p.key} (${p.source_file})`); continue; }
 
     // RIGHTS — a retailer's own photos and text
-    if (!src.supplier && p.rights_confirmed !== true) {
-      err(p.key, 'rights', `photos and text come from ${hostOf(src.url) || src.platform}, a retailer's own store, not a supplier — set rights_confirmed: true only after the merchant confirms they may use them`);
+    const own = ownShop(p, src);
+    const from = hostOf(src.url) || src.platform;
+    if ('own_shop' in p && !src.supplier && typeof p.own_shop !== 'boolean') {
+      err(p.key, 'rights', `own_shop is not answered — ask the merchant: is ${from} their OWN shop, the one they are moving here? true: its product names (the links Google, ads and customers hold), its prices and its texts are kept. false: somebody else's shop, so a new price, a rewritten copy and rights_confirmed`);
+    }
+    if (!src.supplier && !own && p.rights_confirmed !== true) {
+      err(p.key, 'rights', `photos and text come from ${from}, a retailer's own store, not a supplier — set rights_confirmed: true only after the merchant confirms they may use them`);
     }
 
     // PRICE
-    for (const m of pricesFor(p, src, plan.pricing || {}).errors) err(p.key, 'price', m);
+    const prices = pricesFor(p, src, plan.pricing || {});
+    for (const m of prices.errors) err(p.key, 'price', m);
+    // their own price, as it is on the old shop: only when both shops sell in the same currency
+    const same = own ? ownPrices(p, src, prices) : [];
+    if (same.length) {
+      const here = String(plan.store?.currency ?? '').trim().toUpperCase();
+      const there = String(src.price?.currency ?? '').toUpperCase();
+      if (!here) err(p.key, 'price', 'store.currency is not set — the currency this store sells in (e.g. "MAD"): the old shop\'s prices are kept as they are only in the same currency');
+      else if (there && there !== here) err(p.key, 'price', `${same[0]} is the old shop's price in ${there}, and this store sells in ${here} — convert it with the merchant`);
+    }
 
     // COPY
     const c = p.copy || {};
     if (!(c.language || plan.store?.language)) err(p.key, 'copy', 'copy.language (or store.language) is not set — the language the copy is written in');
     if (!c.title || !String(c.title).trim()) err(p.key, 'copy', 'copy.title is empty — write the product title for this store');
-    else if (normText(c.title) === normText(src.facts.title)) err(p.key, 'copy', 'copy.title is the source\'s title as-is — rewrite it');
+    else if (!own && normText(c.title) === normText(src.facts.title)) err(p.key, 'copy', 'copy.title is the source\'s title as-is — rewrite it');
     if (!c.long_description || !stripTags(c.long_description).trim()) err(p.key, 'copy', 'copy.long_description is empty — write the description from the facts');
     for (const f of ['long_description', 'short_description']) {
+      if (own) {
+        // their own text, as it is — but a photo it shows from the old shop's server goes when that shop closes
+        const theirs = new Set(descriptionImages(src.facts.description_html));
+        const shown = descriptionImages(c[f]).filter((u) => theirs.has(u));
+        if (shown.length) err(p.key, 'copy', `copy.${f} shows ${shown.length} photo(s) from the old shop (${[...new Set(shown.map((u) => hostOf(u.replace(/^\/\//, 'https://')) || u))].join(', ')}), which disappear when it closes — take the <img> out of the text, and keep the photo in images[] if the product needs it`);
+        continue;
+      }
       const share = c[f] ? copiedShare(c[f], src.facts.description_text) : 0;
       if (share >= COPY_LIMIT) err(p.key, 'copy', `copy.${f} repeats the source's description (${Math.round(share * 100)}% of its 3-word runs) — rewrite it`);
     }
-    const slug = c.slug || slugify(c.title);
-    if (c.title && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) err(p.key, 'copy', `copy.slug "${slug}" — set a slug of a-z, 0-9 and "-" (a title in another script needs one written)`);
+    const slug = slugOf(p, src);
+    if (own) {
+      if (c.title && !KEPT_SLUG.test(slug)) err(p.key, 'copy', `copy.slug "${slug}" — set the product's name in its old address (letters, digits, "-" and "_")`);
+    } else if (c.title && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) err(p.key, 'copy', `copy.slug "${slug}" — set a slug of a-z, 0-9 and "-" (a title in another script needs one written)`);
     // The description's caveats: a copy without "cup not included" promises a cup, and the parcel is refused.
     if (src.facts?.notes?.length && p.notes_checked !== true) {
       err(p.key, 'copy', `the source says: ${src.facts.notes.map((n) => `"${n}"`).join(' · ')} — the copy must tell the shopper what is (and is not) in the parcel and any sizing warning, and promise nothing these contradict; then set notes_checked: true`);
@@ -691,7 +790,7 @@ export function productBody(p, src, { prices, featuredId, galleryIds, create }) 
   const c = p.copy;
   const body = {
     title: String(c.title).trim(),
-    slug: c.slug || slugify(c.title),
+    slug: slugOf(p, src),
     ...(create ? { status: 'draft' } : {}),
     category_slugs: [...new Set([...(p.category?.slugs || []), ...(p.category?.create || []).map((x) => x.slug)])],
     regular_price: prices.regular_price,
